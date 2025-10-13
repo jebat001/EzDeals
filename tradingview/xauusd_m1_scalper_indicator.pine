@@ -1,0 +1,153 @@
+//@version=5
+indicator("XAUUSD M1 Scalper Pro (Non‑Repaint)", overlay=true, timeframe="1", max_lines_count=800, max_labels_count=800)
+
+// =============================
+// Inputs
+// =============================
+lenEMA     = input.int(50,  "Trend EMA length")
+lenEMAfast = input.int(21,  "Fast EMA length")
+lenRSI     = input.int(14,  "RSI length")
+lenATR     = input.int(14,  "ATR length")
+atrMultSL  = input.float(1.2, "ATR multiple for exit trail", step=0.1)
+pivLeft    = input.int(2, "Pivot left bars", minval=1, maxval=50)
+pivRight   = input.int(2, "Pivot right bars", minval=1, maxval=50)
+dblTolPct  = input.float(0.15, "Double top/bottom tolerance (%)", step=0.01)
+showSR     = input.bool(true, "Show Support/Resistance")
+showPatterns = input.bool(true, "Show Double Top/Bottom")
+showLabels = input.bool(true, "Show per‑candle direction labels")
+showSignals = input.bool(true, "Show entry/exit signals")
+paintBars   = input.bool(true, "Color candles by direction")
+
+// =============================
+// Non‑repainting primitives
+// We only use confirmed pivots (ta.pivothigh/low confirm after 'pivRight' bars)
+// and we never reference real-time future values. All labels/lines use barstate.isconfirmed.
+// =============================
+emaTrend = ta.ema(close, lenEMA)
+emaFast  = ta.ema(close, lenEMAfast)
+rsi      = ta.rsi(close, lenRSI)
+atr      = ta.atr(lenATR)
+
+// Direction score (per-candle): combine EMA slope, fast/slow relationship, RSI position, momentum
+emaSlopeUp   = emaTrend > emaTrend[1]
+emaSlopeDown = emaTrend < emaTrend[1]
+fastAbove    = emaFast > emaTrend
+fastBelow    = emaFast < emaTrend
+rsiBull      = rsi > 55
+rsiBear      = rsi < 45
+momUp        = close > open and close > close[1]
+momDown      = close < open and close < close[1]
+
+bullScore = (emaSlopeUp ? 1 : 0) + (fastAbove ? 1 : 0) + (rsiBull ? 1 : 0) + (momUp ? 1 : 0)
+bearScore = (emaSlopeDown ? 1 : 0) + (fastBelow ? 1 : 0) + (rsiBear ? 1 : 0) + (momDown ? 1 : 0)
+
+// Direction label each bar
+if paintBars
+    barcolor(bullScore > bearScore ? color.new(color.teal, 0) : bullScore < bearScore ? color.new(color.red, 0) : na)
+
+if showLabels and barstate.isconfirmed
+    dirTxt = bullScore > bearScore ? "BUY" : bullScore < bearScore ? "SELL" : "NEUTRAL"
+    dirColor = bullScore > bearScore ? color.new(color.teal, 0) : bullScore < bearScore ? color.new(color.red, 0) : color.new(color.gray, 0)
+    label.new(bar_index, high, dirTxt, style=label.style_label_down, color=color.new(dirColor, 0), textcolor=color.white, size=size.tiny)
+
+// Entry logic: require alignment and a small pullback to avoid chasing
+pullbackOkLong  = low <= emaFast and close > emaFast and bullScore >= 3
+pullbackOkShort = high >= emaFast and close < emaFast and bearScore >= 3
+
+longSignal  = showSignals and barstate.isconfirmed and pullbackOkLong
+shortSignal = showSignals and barstate.isconfirmed and pullbackOkShort
+
+plotshape(longSignal,  title="Long Entry",  style=shape.triangleup,   location=location.belowbar, color=color.lime,   size=size.tiny)
+plotshape(shortSignal, title="Short Entry", style=shape.triangledown, location=location.abovebar, color=color.red,    size=size.tiny)
+
+// Exit logic: ATR trailing stop relative to entry direction and optional SR touch
+var float trailLong  = na
+var float trailShort = na
+
+if longSignal
+    trailLong := close - atrMultSL * atr
+    trailShort := na
+else if shortSignal
+    trailShort := close + atrMultSL * atr
+    trailLong := na
+else
+    trailLong  := na(trailLong)  ? na : math.max(trailLong, close - atrMultSL * atr)
+    trailShort := na(trailShort) ? na : math.min(trailShort, close + atrMultSL * atr)
+
+// Nearest SR helpers (computed later after SR arrays are updated)
+var float nearestAbove = na
+var float nearestBelow = na
+
+srTouchExitLong  = showSignals and barstate.isconfirmed and not na(nearestAbove) and high >= nearestAbove
+srTouchExitShort = showSignals and barstate.isconfirmed and not na(nearestBelow) and low  <= nearestBelow
+
+exitLong  = showSignals and barstate.isconfirmed and ((not na(trailLong)  and close < trailLong)  or srTouchExitLong)
+exitShort = showSignals and barstate.isconfirmed and ((not na(trailShort) and close > trailShort) or srTouchExitShort)
+
+plotshape(exitLong,  title="Exit Long",  style=shape.xcross, location=location.abovebar, color=color.orange, size=size.tiny)
+plotshape(exitShort, title="Exit Short", style=shape.xcross, location=location.belowbar, color=color.orange, size=size.tiny)
+
+// Support/Resistance from confirmed pivots
+ph = ta.pivothigh(high, pivLeft, pivRight)
+pl = ta.pivotlow(low,  pivLeft, pivRight)
+
+var line[] srLines = array.new_line()
+var float[] srPrices = array.new_float()
+
+newSR(price, isHigh) =>
+    col = isHigh ? color.new(color.red, 0) : color.new(color.teal, 0)
+    l = line.new(bar_index - pivRight, price, bar_index, price, extend=extend.right, color=col, width=1)
+    array.push(srLines, l)
+    array.push(srPrices, price)
+
+if showSR and barstate.isconfirmed
+    if not na(ph)
+        newSR(ph, true)
+    if not na(pl)
+        newSR(pl, false)
+
+// Prune old SR lines to stay within limits
+maxSR = 50
+if array.size(srLines) > maxSR
+    rmCount = array.size(srLines) - maxSR
+    for i = 0 to rmCount - 1
+        line.delete(array.shift(srLines))
+        array.shift(srPrices)
+
+// Compute nearest SR above and below current price for exits and context
+nearestAbove := na
+nearestBelow := na
+srCount = array.size(srPrices)
+for i = 0 to srCount - 1
+    _p = array.get(srPrices, i)
+    nearestAbove := (_p > close and (na(nearestAbove) or _p < nearestAbove)) ? _p : nearestAbove
+    nearestBelow := (_p < close and (na(nearestBelow) or _p > nearestBelow)) ? _p : nearestBelow
+
+// Visual hint for nearest SR levels
+plot(nearestAbove, title="Nearest Resistance", style=plot.style_circles, color=color.new(color.red, 60))
+plot(nearestBelow, title="Nearest Support",    style=plot.style_circles, color=color.new(color.teal, 60))
+
+// Double Top / Double Bottom detection from confirmed pivots
+// Trigger only on the bar where the 2nd pivot confirms to avoid multi-bar spamming
+lastHigh  = ta.valuewhen(not na(ph), ph, 0)
+prevHigh  = ta.valuewhen(not na(ph), ph, 1)
+lastLow   = ta.valuewhen(not na(pl), pl, 0)
+prevLow   = ta.valuewhen(not na(pl), pl, 1)
+
+pctDiff(a, b) => math.abs(a - b) / ((a + b) / 2.0) * 100.0
+
+doubleTopBar   = showPatterns and barstate.isconfirmed and not na(ph) and not na(prevHigh) and pctDiff(ph, prevHigh) <= dblTolPct
+doubleBottomBar= showPatterns and barstate.isconfirmed and not na(pl) and not na(prevLow)  and pctDiff(pl, prevLow)  <= dblTolPct
+
+plotshape(doubleTopBar, title="Double Top", style=shape.labeldown, location=location.abovebar, color=color.new(color.maroon, 0), text="DT", textcolor=color.white, size=size.tiny)
+plotshape(doubleBottomBar, title="Double Bottom", style=shape.labelup, location=location.belowbar, color=color.new(color.green, 0), text="DB", textcolor=color.white, size=size.tiny)
+
+// Visuals
+plot(emaTrend, color=color.new(color.orange, 0), title="EMA Trend")
+plot(emaFast,  color=color.new(color.yellow, 0), title="EMA Fast")
+
+// Alerts
+alertcondition(longSignal,  title="Long Signal",  message="XAUUSD M1: Long entry signal")
+alertcondition(shortSignal, title="Short Signal", message="XAUUSD M1: Short entry signal")
+alertcondition(exitLong,    title="Exit Long",    message="XAUUSD M1: Exit long (trail/condition)")
+alertcondition(exitShort,   title="Exit Short",   message="XAUUSD M1: Exit short (trail/condition)")
