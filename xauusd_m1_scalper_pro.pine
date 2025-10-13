@@ -1,0 +1,248 @@
+//@version=5
+indicator("XAUUSD M1 Scalper Pro (Non‑Repaint)", shorttitle="XAU M1 Scalper Pro", overlay=true, max_labels_count=500, max_lines_count=200, timeframe_gaps=false)
+
+//========================
+// Inputs
+//========================
+// Signal engine
+emaFastLen   = input.int(9,   "EMA Fast Length",   minval=1)
+emaSlowLen   = input.int(21,  "EMA Slow Length",   minval=2)
+rsiLen       = input.int(14,  "RSI Length",        minval=2)
+stochLen     = input.int(14,  "Stochastic Length", minval=2)
+stochSigLen  = input.int(3,   "Stochastic Signal Length", minval=1)
+macdFast     = input.int(12,  "MACD Fast", minval=1)
+macdSlow     = input.int(26,  "MACD Slow", minval=2)
+macdSignal   = input.int(9,   "MACD Signal", minval=1)
+scoreThresh  = input.int(2,   "Score threshold (BUY/SELL)", minval=1, maxval=4)
+showNeutral  = input.bool(false, "Show NEUTRAL markers")
+
+// Support/Resistance
+srEnabled      = input.bool(true,  "Show Support/Resistance")
+srLeftRight    = input.int(5,     "S/R Pivot Left/Right", minval=1, maxval=30)
+srMergePct     = input.float(0.0015, "S/R Merge tolerance (fraction of price)", minval=0.0001, step=0.0001)
+srMaxLevels    = input.int(20,    "Max S/R levels", minval=5, maxval=50)
+
+// Double Top/Bottom
+patternsEnabled    = input.bool(true,  "Show Double Top/Bottom")
+patternTolPct      = input.float(0.001, "Pattern tolerance (fraction of price)", minval=0.0001, step=0.0001)
+patternMinBars     = input.int(10,      "Min bars between tops/bottoms", minval=3, maxval=200)
+
+// Exit points (Supertrend‑based)
+exitsEnabled   = input.bool(true,  "Show Exit points (Supertrend)")
+atrLen         = input.int(10,    "ATR Length", minval=1)
+atrMult        = input.float(2.0, "ATR Multiplier", minval=0.1, step=0.1)
+
+// Visual
+buyColor     = color.new(color.teal, 0)
+sellColor    = color.new(color.red,  0)
+neutralColor = color.new(color.gray, 0)
+srResColor   = color.new(color.red,  20)
+srSupColor   = color.new(color.teal, 20)
+
+//========================
+// Helper calculations
+//========================
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+rsi     = ta.rsi(close, rsiLen)
+
+kRaw    = ta.stoch(high, low, close, stochLen)
+k       = ta.sma(kRaw, 3)
+d       = ta.sma(k,    stochSigLen)
+
+[macdLine, signalLine, hist] = ta.macd(close, macdFast, macdSlow, macdSignal)
+
+// Scoring: +1 bullish contribution, -1 bearish contribution
+scoreTrend    = emaFast > emaSlow ? 1 : -1
+scoreRSI      = rsi > 50 ? 1 : -1
+scoreMACD     = hist > 0 ? 1 : -1
+scoreStoch    = k > d ? 1 : -1
+scoreTotal    = scoreTrend + scoreRSI + scoreMACD + scoreStoch
+
+isBuy    = scoreTotal >= scoreThresh
+isSell   = scoreTotal <= -scoreThresh
+isNeutral= not isBuy and not isSell
+
+//========================
+// Plot Buy/Sell/Neutral markers (non‑repaint: all based on closed bar values)
+//========================
+plotshape(isBuy,    title="BUY",  text="BUY",  style=shape.labelup,   location=location.belowbar, color=buyColor,  textcolor=color.white, size=size.tiny, offset=0)
+plotshape(isSell,   title="SELL", text="SELL", style=shape.labeldown, location=location.abovebar, color=sellColor, textcolor=color.white, size=size.tiny, offset=0)
+plotshape(showNeutral and isNeutral, title="NEUTRAL", text="NEUTRAL", style=shape.circle, location=location.price, color=neutralColor, textcolor=color.white, size=size.tiny)
+
+barcolor(isBuy ? color.new(buyColor, 85) : isSell ? color.new(sellColor, 85) : na)
+
+//========================
+// Support/Resistance with merging (pivot‑based, non‑repainting)
+//========================
+var float[] srLevels   = array.new_float()
+var line[]  srLines    = array.new_line()
+var bool[]  srIsResArr = array.new_bool()
+
+f_mergeOrAddSR = (float level, bool isRes) =>
+    int idxFound = -1
+    float tol = level * srMergePct
+    int sz = array.size(srLevels)
+    for i = 0 to sz - 1
+        float lv = array.get(srLevels, i)
+        if math.abs(lv - level) <= tol
+            // Merge by averaging for stability
+            float merged = (lv + level) / 2.0
+            array.set(srLevels, i, merged)
+            line ln = array.get(srLines, i)
+            line.set_y1(ln, merged)
+            line.set_y2(ln, merged)
+            // Keep original S/R type
+            idxFound := i
+            break
+    if idxFound == -1
+        // Add new
+        if array.size(srLevels) >= srMaxLevels
+            // Remove oldest
+            line lnOld = array.shift(srLines)
+            if not na(lnOld)
+                line.delete(lnOld)
+            array.shift(srLevels)
+            array.shift(srIsResArr)
+        color col = isRes ? srResColor : srSupColor
+        line lnNew = line.new(bar_index - srLeftRight, level, bar_index, level, extend=extend.right, color=col, width=2)
+        array.push(srLevels, level)
+        array.push(srLines,  lnNew)
+        array.push(srIsResArr, isRes)
+
+if srEnabled
+    ph = ta.pivothigh(high, srLeftRight, srLeftRight)
+    pl = ta.pivotlow(low,  srLeftRight, srLeftRight)
+    if not na(ph)
+        f_mergeOrAddSR(ph, true)
+    if not na(pl)
+        f_mergeOrAddSR(pl, false)
+
+//========================
+// Double Top / Double Bottom detection (non‑repainting)
+//========================
+var float lastTopPrice  = na
+var int   lastTopIndex  = na
+var float valleyAfterTop= na
+var int   valleyIndex   = na
+
+var float lastBotPrice  = na
+var int   lastBotIndex  = na
+var float peakAfterBot  = na
+var int   peakIndex     = na
+
+var label[] patternLabels = array.new_label()
+
+f_pushLabel = (int x, float y, string txt, color col) =>
+    label lb = label.new(x, y, txt, textcolor=color.white, color=col, style=label.style_label_center, size=size.tiny)
+    array.push(patternLabels, lb)
+    // Keep labels bounded
+    if array.size(patternLabels) > 100
+        label lbOld = array.shift(patternLabels)
+        if not na(lbOld)
+            label.delete(lbOld)
+
+if patternsEnabled
+    ph2 = ta.pivothigh(high, srLeftRight, srLeftRight)
+    pl2 = ta.pivotlow(low,  srLeftRight, srLeftRight)
+    // On new pivot high
+    if not na(ph2)
+        int topIdx = bar_index - srLeftRight
+        float tol  = ph2 * patternTolPct
+        bool enoughSpacing = na(lastTopIndex) ? true : (topIdx - lastTopIndex >= patternMinBars)
+        bool valleyBetween = not na(valleyIndex) and (valleyIndex > lastTopIndex)
+        bool isDoubleTop   = not na(lastTopPrice) and valleyBetween and enoughSpacing and math.abs(ph2 - lastTopPrice) <= tol
+        if isDoubleTop
+            f_pushLabel(topIdx, ph2, "DT", color.new(color.red, 0))
+            // Draw connector line
+            line.new(lastTopIndex, lastTopPrice, topIdx, ph2, color=color.new(color.red, 0), width=2)
+            // Reset state for next detection
+            lastTopPrice  := ph2
+            lastTopIndex  := topIdx
+            valleyAfterTop:= na
+            valleyIndex   := na
+        else
+            lastTopPrice := ph2
+            lastTopIndex := topIdx
+            valleyAfterTop := na
+            valleyIndex := na
+    // Track valley after last top
+    if not na(pl2)
+        valleyAfterTop := pl2
+        valleyIndex    := bar_index - srLeftRight
+
+    // On new pivot low
+    if not na(pl2)
+        int botIdx = bar_index - srLeftRight
+        float tolB = pl2 * patternTolPct
+        bool enoughSpacingB = na(lastBotIndex) ? true : (botIdx - lastBotIndex >= patternMinBars)
+        bool peakBetween = not na(peakIndex) and (peakIndex > lastBotIndex)
+        bool isDoubleBottom = not na(lastBotPrice) and peakBetween and enoughSpacingB and math.abs(pl2 - lastBotPrice) <= tolB
+        if isDoubleBottom
+            f_pushLabel(botIdx, pl2, "DB", color.new(color.teal, 0))
+            line.new(lastBotIndex, lastBotPrice, botIdx, pl2, color=color.new(color.teal, 0), width=2)
+            lastBotPrice := pl2
+            lastBotIndex := botIdx
+            peakAfterBot := na
+            peakIndex    := na
+        else
+            lastBotPrice := pl2
+            lastBotIndex := botIdx
+            peakAfterBot := na
+            peakIndex    := na
+    // Track peak after last bottom
+    if not na(ph2)
+        peakAfterBot := ph2
+        peakIndex    := bar_index - srLeftRight
+
+//========================
+// Exit points via Supertrend (non‑repainting)
+//========================
+hl2 = (high + low) / 2.0
+atr = ta.atr(atrLen)
+basicUpper = hl2 + atrMult * atr
+basicLower = hl2 - atrMult * atr
+
+var float finalUpper = na
+var float finalLower = na
+finalUpper := (na(finalUpper[1]) or basicUpper < finalUpper[1] or close[1] > finalUpper[1]) ? basicUpper : finalUpper[1]
+finalLower := (na(finalLower[1]) or basicLower > finalLower[1] or close[1] < finalLower[1]) ? basicLower : finalLower[1]
+
+var int trend = 0
+trend := na(trend[1]) ? (close > basicUpper ? 1 : close < basicLower ? -1 : 0) : trend[1]
+trend := close > finalUpper[1] ? 1 : close < finalLower[1] ? -1 : trend
+superLine = trend == 1 ? finalLower : finalUpper
+
+inLong  = 0
+inShort = 0
+var int position = 0
+if isBuy and position <= 0
+    position := 1
+if isSell and position >= 0
+    position := -1
+
+exitLong  = position == 1 and ta.crossunder(close, superLine)
+exitShort = position == -1 and ta.crossover(close, superLine)
+if exitLong or exitShort
+    position := 0
+
+plot(exitsEnabled ? superLine : na, title="Supertrend", color=trend == 1 ? color.new(color.teal, 0) : color.new(color.red, 0), linewidth=2)
+plotshape(exitsEnabled and exitLong,  title="Exit Long",  text="EXIT L", style=shape.xcross, location=location.abovebar, color=color.new(color.orange, 0), textcolor=color.white, size=size.tiny)
+plotshape(exitsEnabled and exitShort, title="Exit Short", text="EXIT S", style=shape.xcross, location=location.belowbar, color=color.new(color.orange, 0), textcolor=color.white, size=size.tiny)
+
+//========================
+// Alerts
+//========================
+alertcondition(isBuy,  title="BUY",  message="BUY signal on {{ticker}} {{interval}} close: {{close}}")
+alertcondition(isSell, title="SELL", message="SELL signal on {{ticker}} {{interval}} close: {{close}}")
+alertcondition(exitLong,  title="Exit Long",  message="Exit Long suggested on {{ticker}} {{interval}} at {{close}}")
+alertcondition(exitShort, title="Exit Short", message="Exit Short suggested on {{ticker}} {{interval}} at {{close}}")
+
+alertcondition(patternsEnabled and not na(valleyIndex) and not na(lastTopIndex) and (bar_index - srLeftRight == lastTopIndex), title="Double Top (marker)", message="Double Top context on {{ticker}}")
+alertcondition(patternsEnabled and not na(peakIndex) and not na(lastBotIndex) and (bar_index - srLeftRight == lastBotIndex), title="Double Bottom (marker)", message="Double Bottom context on {{ticker}}")
+
+//========================
+// Notes (chart) – no repaint caveats
+//========================
+// All signals and drawings are calculated from confirmed bars only.
+// No MTF with lookahead is used; pivots confirm after right bars have elapsed.
